@@ -1,0 +1,331 @@
+openapi: "3.0.0"
+
+info:
+  title: Centilio Reports — Facebook Integration Internal Routes
+  version: "1.0.0"
+  description: |
+    Internal HTTP routes exposed by the Centilio Reports (Struts 2) application
+    for the Facebook integration. All routes are registered in src/struts.xml.
+    Base URL in production: http://localhost:8080/reports/
+
+servers:
+  - url: http://localhost:8080/reports
+    description: Local Tomcat development server
+
+tags:
+  - name: OAuth Flow
+    description: Initiate OAuth and handle Facebook's redirect callback
+  - name: Pages
+    description: Facebook Page listing and selection
+  - name: Ad Accounts
+    description: Ad account listing and selection
+  - name: Ads Data
+    description: Extract, query, and export Facebook Ads data
+
+paths:
+
+  # ─────────────────────────────────────────────
+  # OAUTH — Step 1: Initiate
+  # ─────────────────────────────────────────────
+  /auth/facebook:
+    get:
+      tags: [OAuth Flow]
+      summary: Start OAuth Authorization Code flow
+      description: |
+        Action class: FacebookAuthRequestAction
+        Calls OAuth2ServiceFactory.getOAuth2Instance(FACEBOOK_LEAD_GEN, orgId)
+        → FacebookLeadgenOauth.authorizationCodeRequest()
+        → builds Facebook dialog URL and returns it to the frontend.
+        The frontend then redirects the user to that URL.
+      parameters:
+        - name: org_id
+          in: query
+          required: true
+          schema:
+            type: integer
+          description: Centilio organization ID
+      responses:
+        "200":
+          description: JSON with the Facebook OAuth redirect URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  auth_url:
+                    type: string
+                    format: uri
+                    description: Full URL to Facebook's /dialog/oauth
+
+  # ─────────────────────────────────────────────
+  # OAUTH — Step 2: Callback (Facebook redirects here)
+  # ─────────────────────────────────────────────
+  /callback/facebook:
+    get:
+      tags: [OAuth Flow]
+      summary: OAuth callback — exchange code for tokens and persist
+      description: |
+        Action class: FacebookCallBackAction
+        Facebook redirects here after user grants consent.
+        Flow:
+          1. Extract `code` and `state` from query params
+          2. Decrypt `state` → recover user_id and org_id
+          3. Call FacebookLeadgenOauth.accessTokensRequest(code)
+             a. Exchange code for user access token (Graph API /v21.0/oauth/access_token)
+             b. Fetch user profile (Graph API /me?fields=picture,name)
+          4. Store token in CHANNELS table via SocialRepository
+          5. Return success response
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Authorization code issued by Facebook
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+          description: AES-encrypted state containing user_id and org_id
+      responses:
+        "200":
+          description: Token stored successfully, returns success JSON
+        "400":
+          description: Invalid state or token exchange failure
+
+  # ─────────────────────────────────────────────
+  # PAGES — List
+  # ─────────────────────────────────────────────
+  /facebook/pages/list:
+    get:
+      tags: [Pages]
+      summary: List Facebook Pages the org's account can manage
+      description: |
+        Action class: FacebookPagesListAction
+        Retrieves the user access token from CHANNELS (by org_id + type=12),
+        then calls Graph API /{facebook_user_id}/accounts to list pages.
+      parameters:
+        - name: org_id
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: type
+          in: query
+          required: true
+          schema:
+            type: integer
+          example: 12
+          description: Channel type constant for FACEBOOK_LEAD_GEN
+      responses:
+        "200":
+          description: JSON array of Facebook Pages
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        name:
+                          type: string
+                        access_token:
+                          type: string
+                        picture:
+                          type: object
+
+  # ─────────────────────────────────────────────
+  # PAGES — Store Selected Page + Schedule Job
+  # ─────────────────────────────────────────────
+  /facebook/pages/store:
+    post:
+      tags: [Pages]
+      summary: Save selected page tokens and schedule daily lead sync job
+      description: |
+        Action class: FacebookPageTokenAction
+        Persists the selected page's access token to the database.
+        After storing, creates a RepeatedSchedulerServe job:
+          - Class: com.centilio.reports.job.FacebookLeadSyncJob
+          - Type: FACEBOOK_LEAD_SYNC_JOB
+          - Schedule: EVERY_DAY starting tomorrow at 9 AM (org timezone)
+          - Expiry: NEVER_EXPIRES
+        This job runs daily to sync new leads from Lead Gen forms.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                org_id:
+                  type: integer
+                page_id:
+                  type: string
+                page_name:
+                  type: string
+                access_token:
+                  type: string
+                  description: Page-scoped access token from /facebook/pages/list
+      responses:
+        "200":
+          description: Page token stored and daily sync job scheduled
+
+  # ─────────────────────────────────────────────
+  # AD ACCOUNTS — List
+  # ─────────────────────────────────────────────
+  /facebook/adaccounts/list:
+    get:
+      tags: [Ad Accounts]
+      summary: List Facebook Ad Accounts accessible to the org
+      description: |
+        Action class: FacebookAdAccountsListAction
+        Retrieves user access token from CHANNELS (by org_id + type=12),
+        then calls Graph API /v19.0/{facebook_user_id}/adaccounts.
+        Returns ad accounts with status, currency, and timezone info.
+      parameters:
+        - name: org_id
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: type
+          in: query
+          required: true
+          schema:
+            type: integer
+          example: 12
+      responses:
+        "200":
+          description: List of ad accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          example: "act_765709165513273"
+                        account_id:
+                          type: string
+                        name:
+                          type: string
+                        account_status:
+                          type: integer
+                        currency:
+                          type: string
+                        timezone_name:
+                          type: string
+
+  # ─────────────────────────────────────────────
+  # AD ACCOUNTS — Store Selected Account
+  # ─────────────────────────────────────────────
+  /facebook/adaccounts/store:
+    post:
+      tags: [Ad Accounts]
+      summary: Persist selected ad account to the database
+      description: |
+        Action class: FacebookAdAccountTokenAction
+        Stores the selected ad account ID and name into the database
+        so it can be referenced during ads data extraction.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                org_id:
+                  type: integer
+                account_id:
+                  type: string
+                  example: "act_765709165513273"
+                account_name:
+                  type: string
+      responses:
+        "200":
+          description: Ad account stored successfully
+
+  # ─────────────────────────────────────────────
+  # ADS DATA — Extract & Store to DB
+  # ─────────────────────────────────────────────
+  /facebook-ads/extract:
+    get:
+      tags: [Ads Data]
+      summary: Extract Facebook Ads insights and store to 7 database tables
+      description: |
+        Action class: FacebookAdsAction (readAction for GET)
+        Depending on the `action` query param, this endpoint has 4 modes:
+
+        Mode 1 — Extract (no action param):
+          Fetches insights from Graph API at all 4 levels (account, campaign, adset, ad)
+          for each configured ad account, and upserts into 7 PostgreSQL tables:
+            - fb_accounts, fb_campaigns, fb_adsets, fb_ads (master data)
+            - fb_account_insights, fb_campaign_insights, fb_adset_insights (performance)
+
+        Mode 2 — merged-data:
+          Returns already-stored data joined across all 7 tables as a unified JSON array.
+
+        Mode 3 — export-csv:
+          Returns merged data as a downloadable CSV file.
+
+        Mode 4 — export-excel:
+          Returns merged data as an Excel (.xlsx) file with 7 sheets:
+            Sheet 1: Account Master
+            Sheet 2: Campaign Master
+            Sheet 3: AdSet Master
+            Sheet 4: Ads Master
+            Sheet 5: Account Insights
+            Sheet 6: Campaign Insights
+            Sheet 7: AdSet Insights
+      parameters:
+        - name: platform
+          in: query
+          required: false
+          schema:
+            type: integer
+          example: 12
+          description: Platform constant — 12 = Facebook
+        - name: org_id
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: date_range
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [today, weekly, monthly]
+          description: |
+            Maps to Facebook date_preset:
+              today   → today
+              weekly  → this_week
+              monthly → this_month
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [merged-data, export-csv, export-excel]
+          description: |
+            Omit to trigger data extraction.
+            Use merged-data, export-csv, or export-excel for read/export modes.
+      responses:
+        "200":
+          description: |
+            Varies by action:
+            - (no action): { success: true, records_synced: N }
+            - merged-data: JSON array of unified ad records
+            - export-csv: CSV file download
+            - export-excel: .xlsx file download with 7 sheets

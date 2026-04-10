@@ -1,0 +1,572 @@
+openapi: "3.0.0"
+
+info:
+  title: Facebook Graph API Endpoints Used in Centilio Reports
+  version: "1.0.0"
+  description: |
+    All Facebook Graph API endpoints consumed by the Centilio Reports application.
+    The app uses two API versions concurrently:
+      - v21.0 for OAuth (dialog + token exchange)
+      - v24.0 for Lead Gen (forms, leads)
+      - v19.0 for Ads (accounts, insights)
+
+servers:
+  - url: https://graph.facebook.com
+    description: Facebook Graph API base
+  - url: https://www.facebook.com
+    description: Facebook OAuth Dialog base
+
+tags:
+  - name: OAuth
+    description: Authorization code flow endpoints
+  - name: User
+    description: User profile and identity
+  - name: Pages
+    description: Facebook Page access and management
+  - name: Ad Accounts
+    description: Ad account listing and management
+  - name: Lead Gen
+    description: Lead generation forms and lead data
+  - name: Ads Insights
+    description: Ads performance insights at all hierarchy levels
+
+paths:
+
+  # ─────────────────────────────────────────────
+  # OAUTH — Authorization Dialog
+  # ─────────────────────────────────────────────
+  /v21.0/dialog/oauth:
+    get:
+      tags: [OAuth]
+      summary: Initiate OAuth Authorization Code flow
+      description: |
+        Redirects the user to Facebook's OAuth consent screen.
+        Called via: GET /auth/facebook?org_id={orgId} on the app.
+        The state param is AES-encrypted JSON {user_id, org_id} for CSRF protection.
+      servers:
+        - url: https://www.facebook.com
+      parameters:
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "YOUR_FACEBOOK_APP_ID"
+          description: Facebook App ID
+        - name: redirect_uri
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uri
+          example: "https://c8c5ca49165b.ngrok-free.app/reports/callback/facebook"
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+          description: AES-encrypted JSON containing user_id and org_id
+        - name: config_id
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "757427340533350"
+          description: Facebook Login for Business config ID (controls scope)
+      responses:
+        "302":
+          description: Redirects user to Facebook consent screen
+
+  # ─────────────────────────────────────────────
+  # OAUTH — Token Exchange
+  # ─────────────────────────────────────────────
+  /v21.0/oauth/access_token:
+    get:
+      tags: [OAuth]
+      summary: Exchange authorization code for access token
+      description: |
+        Called after the user grants consent and Facebook redirects back with a code.
+        App exchanges the code for a user access token.
+        HTTP method used by the app: GET (query-param style).
+      parameters:
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "YOUR_FACEBOOK_APP_ID"
+        - name: client_secret
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "YOUR_FACEBOOK_APP_SECRET"
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Authorization code received at callback
+        - name: redirect_uri
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uri
+      responses:
+        "200":
+          description: Access token response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token:
+                    type: string
+                  token_type:
+                    type: string
+                    example: bearer
+                  expires_in:
+                    type: integer
+                    description: Seconds until expiry
+
+  # ─────────────────────────────────────────────
+  # USER — Profile Info
+  # ─────────────────────────────────────────────
+  /me:
+    get:
+      tags: [User]
+      summary: Fetch authenticated user's profile
+      description: |
+        Called immediately after token exchange to retrieve the Facebook user ID,
+        display name, and profile picture URL. These are stored in the CHANNELS table.
+      parameters:
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: fields
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "picture,name"
+      responses:
+        "200":
+          description: User profile data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: Facebook user ID
+                  name:
+                    type: string
+                  picture:
+                    type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          url:
+                            type: string
+                            format: uri
+
+  # ─────────────────────────────────────────────
+  # PAGES — List user's Pages
+  # ─────────────────────────────────────────────
+  /{facebook_user_id}/accounts:
+    get:
+      tags: [Pages]
+      summary: List Facebook Pages managed by the user
+      description: |
+        Fetches all Facebook Pages the user has access to.
+        Called by: GET /facebook/pages/list?org_id={orgId}&type=12
+        The page access_token from each page is stored separately.
+      parameters:
+        - name: facebook_user_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Facebook user ID obtained from /me
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: fields
+          in: query
+          required: false
+          schema:
+            type: string
+          example: "id,name,picture,pagetoken,access_token"
+      responses:
+        "200":
+          description: List of Pages with their page-scoped access tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          description: Page ID
+                        name:
+                          type: string
+                        picture:
+                          type: object
+                        access_token:
+                          type: string
+                          description: Page-scoped access token
+
+  # ─────────────────────────────────────────────
+  # AD ACCOUNTS — List user's Ad Accounts
+  # ─────────────────────────────────────────────
+  /v19.0/{facebook_user_id}/adaccounts:
+    get:
+      tags: [Ad Accounts]
+      summary: List Facebook Ad Accounts accessible by the user
+      description: |
+        Fetches all ad accounts the user can manage.
+        Called by: GET /facebook/adaccounts/list?org_id={orgId}&type=12
+        Uses Graph API v19.0.
+        Selected accounts are stored via POST /facebook/adaccounts/store.
+      parameters:
+        - name: facebook_user_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: fields
+          in: query
+          required: false
+          schema:
+            type: string
+          example: "id,account_id,name,account_status,currency,timezone_name"
+      responses:
+        "200":
+          description: List of ad accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          description: act_XXXXXXXXX format
+                        account_id:
+                          type: string
+                        name:
+                          type: string
+                        account_status:
+                          type: integer
+                          description: "1=Active, 2=Disabled, 3=Unsettled"
+                        currency:
+                          type: string
+                          example: "INR"
+                        timezone_name:
+                          type: string
+                          example: "Asia/Kolkata"
+
+  # ─────────────────────────────────────────────
+  # ADS INSIGHTS — Account Level
+  # ─────────────────────────────────────────────
+  /v19.0/{ad_account_id}/insights:
+    get:
+      tags: [Ads Insights]
+      summary: Fetch insights at account / campaign / adset / ad level
+      description: |
+        The `level` parameter controls the hierarchy.
+        Called by: GET /facebook-ads/extract?platform=12&org_id={orgId}&date_range={range}
+        Pagination: 500 records per page.
+        Retry: 3 attempts with exponential backoff (2s, 4s, 8s) on rate-limit errors (HTTP 429).
+      parameters:
+        - name: ad_account_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: "Format: act_XXXXXXXXX"
+          example: "act_765709165513273"
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: level
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [account, campaign, adset, ad]
+        - name: fields
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Comma-separated insight fields
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+          example: 500
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Cursor for pagination
+        - name: date_preset
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [today, this_week, this_month]
+          description: |
+            Maps from internal date_range param:
+              today → today
+              weekly → this_week
+              monthly → this_month
+      responses:
+        "200":
+          description: Insight records with paging cursor
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      description: Insight record (fields vary by level)
+                  paging:
+                    type: object
+                    properties:
+                      cursors:
+                        type: object
+                        properties:
+                          after:
+                            type: string
+                      next:
+                        type: string
+                        format: uri
+        "429":
+          description: Rate limit exceeded — app retries with exponential backoff
+
+  # ─────────────────────────────────────────────
+  # LEAD GEN — Forms List
+  # ─────────────────────────────────────────────
+  /v24.0/{page_id}/leadgen_forms:
+    get:
+      tags: [Lead Gen]
+      summary: Fetch Lead Gen forms for a Facebook Page
+      description: |
+        Returns all lead generation forms associated with the given page.
+        Pagination: 100 forms per request (cursor-based).
+      parameters:
+        - name: page_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Page-scoped access token
+        - name: fields
+          in: query
+          required: false
+          schema:
+            type: string
+          example: "id,name"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+          example: 100
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Cursor for next page
+      responses:
+        "200":
+          description: List of lead gen forms
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          description: Form ID
+                        name:
+                          type: string
+                  paging:
+                    type: object
+
+  # ─────────────────────────────────────────────
+  # LEAD GEN — Leads with Time Filtering
+  # ─────────────────────────────────────────────
+  /v24.0/{form_id}/leads:
+    get:
+      tags: [Lead Gen]
+      summary: Fetch leads submitted to a Lead Gen form (with time-based filtering)
+      description: |
+        Returns lead submissions for a specific form, filtered by creation time.
+        The `filtering` param is a JSON array with GREATER_THAN / LESS_THAN operators
+        on the `time_created` field (Unix timestamps).
+        Pagination: cursor-based, default 100 per page.
+        Called by the daily scheduled job: FacebookLeadSyncJob (runs at 9 AM per org timezone).
+      parameters:
+        - name: form_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Page-scoped access token
+        - name: fields
+          in: query
+          required: false
+          schema:
+            type: string
+          example: "created_time,id,ad_id,form_id"
+        - name: filtering
+          in: query
+          required: false
+          schema:
+            type: string
+          description: |
+            URL-encoded JSON array, e.g.:
+            [{"field":"time_created","operator":"GREATER_THAN","value":1700000000},
+             {"field":"time_created","operator":"LESS_THAN","value":1700086400}]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+          example: 100
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Cursor for next page
+      responses:
+        "200":
+          description: List of lead submissions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        created_time:
+                          type: string
+                          format: date-time
+                        ad_id:
+                          type: string
+                        form_id:
+                          type: string
+                        field_data:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              name:
+                                type: string
+                              values:
+                                type: array
+                                items:
+                                  type: string
+                  paging:
+                    type: object
+
+  # ─────────────────────────────────────────────
+  # LEAD GEN — Form Details
+  # ─────────────────────────────────────────────
+  /v24.0/{form_id}:
+    get:
+      tags: [Lead Gen]
+      summary: Fetch metadata/details of a specific Lead Gen form
+      description: |
+        Returns detailed information about a form, including its questions and settings.
+      parameters:
+        - name: form_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: access_token
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: fields
+          in: query
+          required: false
+          schema:
+            type: string
+          example: "id,name,questions,status,created_time"
+      responses:
+        "200":
+          description: Form detail object
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                  status:
+                    type: string
+                  created_time:
+                    type: string
+                    format: date-time
+                  questions:
+                    type: array
+                    items:
+                      type: object

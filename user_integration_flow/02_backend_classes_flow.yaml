@@ -1,0 +1,651 @@
+# Backend Classes Flow — Facebook Integration
+# Every class, method, and what it does at each phase
+# Read top-to-bottom — this is the exact execution order
+
+integration:
+  name: Facebook (Lead Gen + Ads)
+  channel_type_constant: 12         # ChannelTypeConstants.FACEBOOK_LEAD_GEN
+  facebook_constant: 11             # ChannelTypeConstants.FACEBOOK (used for page linking)
+  api_versions:
+    oauth: v21.0
+    ads_insights: v19.0
+    lead_gen: v24.0
+
+# ══════════════════════════════════════════════════════════════════
+# PHASE 1 — OAuth Connect
+# ══════════════════════════════════════════════════════════════════
+phase_1_oauth_connect:
+  description: User clicks "Connect Facebook". App builds auth URL, user approves, token stored.
+
+  step_1_auth_url_request:
+    http: "GET /auth/facebook?org_id={orgId}"
+    action_class: com.centilio.reports.integration.action.FacebookAuthRequestAction
+    method: readAction()
+    calls:
+      - class: com.centilio.reports.integration.service.ChannelSerivesImp
+        method: getAuthRequest(channelType=12, orgId)
+        calls:
+          - class: com.centilio.reports.util.OAuth2ServiceFactory
+            method: getOAuth2Instance(12, orgId)
+            returns: new FacebookLeadgenOauth(orgId, userId=1L)
+            calls:
+              - class: com.centilio.reports.services.FacebookLeadgenOauth
+                method: authorizationCodeRequest()
+                logic:
+                  - creates_state_json: '{"user_id": 1, "org_id": 100}'
+                  - encrypts_state: EncryptUtil.encrypt(stateJson) → AES encrypted string
+                  - builds_params:
+                      client_id: "YOUR_FACEBOOK_APP_ID"          # FaceBookLeadGenConstants.CLIENT_ID
+                      redirect_uri: "https://c8c5ca49165b.ngrok-free.app/reports/callback/facebook"
+                      state: AES_ENCRYPTED_STATE
+                      config_id: "757427340533350"           # FaceBookLeadGenConstants.FACEBOOK_CONFIG_ID
+                  - constructs_url: RequestUtils.urlConstructor(FaceBookUrlUtils.FACEBOOK_OAUTH_CODE_GENERATE, params)
+                  - returns: "https://www.facebook.com/v21.0/dialog/oauth?client_id=...&state=...&config_id=..."
+    response: '{ "auth_url": "https://www.facebook.com/v21.0/dialog/oauth?...", "success": true }'
+
+  step_2_facebook_consent:
+    actor: Facebook
+    description: Facebook shows permission screen. User clicks Allow.
+    redirect_to: "/reports/callback/facebook?code=AUTH_CODE&state=ENCRYPTED_STATE"
+
+  step_3_callback:
+    http: "GET /callback/facebook?code={authCode}&state={encryptedState}"
+    action_class: com.centilio.reports.integration.action.FacebookCallBackAction
+    method: readAction()
+    calls:
+      - class: com.centilio.reports.integration.service.ChannelSerivesImp
+        method: saveAccessToken(channelType=12, code, state)
+        logic:
+          decrypt_state:
+            util: com.centilio.reports.common.util.EncryptUtil
+            method: decrypt(state)
+            result: '{"user_id": 1, "org_id": 100}'
+          parse_json:
+            orgId: 100
+            userId: 1
+          get_oauth_instance:
+            factory: OAuth2ServiceFactory.getOAuth2Instance(12, orgId)
+            returns: FacebookLeadgenOauth
+          exchange_code:
+            class: com.centilio.reports.services.FacebookLeadgenOauth
+            method: accessTokensRequest(code)
+            facebook_api_calls:
+              call_1:
+                description: Exchange auth code for user access token
+                url: "https://graph.facebook.com/v21.0/oauth/access_token"
+                method: GET
+                params:
+                  client_id: CLIENT_ID
+                  client_secret: CLIENT_SECRET
+                  code: AUTH_CODE
+                  redirect_uri: CALLBACK_URL
+                util: com.centilio.reports.common.util.HttpURLRequest
+                http_method: HTTPConstants.GET
+                response_fields:
+                  access_token: user-level long-lived token
+                  expires_in: seconds until expiry (currently not stored in at_expiry)
+              call_2:
+                description: Fetch user profile
+                url: "https://graph.facebook.com/me"
+                method: GET
+                params:
+                  access_token: USER_TOKEN
+                  fields: "picture,name"
+                response_fields:
+                  id: Facebook User ID (stored as account_id in SOCIAL)
+                  name: Display name (stored as profile_name)
+                  picture.data.url: Profile photo URL (stored as profile_url)
+            build_model:
+              class: com.centilio.reports.integration.model.ChannelsModel
+              fields_set:
+                access_token: USER_TOKEN
+                account_id: FACEBOOK_USER_ID
+                profile_name: USER_DISPLAY_NAME
+                profile_url: PROFILE_PHOTO_URL
+                created_time: TimeUnitUtil.now()
+                modified_time: TimeUnitUtil.now()
+            persist_to_social:
+              class: com.centilio.reports.services.FacebookLeadgenOauth
+              method: storeClientAccessToken(tokenSaveInfo)
+              repository: com.centilio.reports.integration.respository.SocialRepository
+              table: SOCIAL
+              logic:
+                check_existing: "SELECT * FROM SOCIAL WHERE Account_Id = FACEBOOK_USER_ID"
+                if_not_exists:
+                  operation: INSERT
+                  method: SocialRepository.save(tokenSaveInfo)
+                  sql: "INSERT INTO SOCIAL (access_token, account_id, profile_url, profile_name, created_time, modified_time)"
+                if_exists:
+                  operation: UPDATE
+                  method: SocialRepository.updateSocialInfo(tokenSaveInfo, facebookUserId)
+                  sql: "UPDATE SOCIAL SET access_token=?, modified_time=? WHERE Account_Id=?"
+              returns: ChannelsModel with .id = SOCIAL primary key
+          persist_to_channels:
+            class: com.centilio.reports.integration.service.ChannelSerivesImp
+            method: saveOrUpdateChannelsInfo(integrationStatusModel, channelType=12, orgId)
+            model_fields:
+              org_id: 100
+              user_id: 1
+              channel_id: SOCIAL.id (returned from storeClientAccessToken)
+              status: ACTIVE
+              token_type: 1           # 1 = user-level token
+              channel_type: 12
+            repository: com.centilio.reports.integration.respository.ChannelsRepository
+            table: CHANNELS
+            logic:
+              check_existing: "SELECT * FROM CHANNELS WHERE channel_type=12 AND org_id=100 AND token_type=1"
+              if_not_exists:
+                operation: INSERT
+                method: ChannelsRepository.save(integrationStatusModel)
+              if_exists:
+                operation: UPDATE
+                method: ChannelsRepository.updateById(integrationStatusModel, ...)
+
+  database_state_after_phase_1:
+    SOCIAL:
+      rows: 1
+      sample:
+        id: auto-generated PK
+        access_token: USER_ACCESS_TOKEN
+        account_id: FACEBOOK_USER_ID
+        profile_name: "Seetha Kumar"
+        profile_url: "https://..."
+        ad_account_id: null         # not yet set
+        ad_account_name: null       # not yet set
+    CHANNELS:
+      rows: 1
+      sample:
+        channel_type: 12
+        org_id: 100
+        token_type: 1
+        channel_id: SOCIAL.id
+        status: ACTIVE
+
+# ══════════════════════════════════════════════════════════════════
+# PHASE 2 — Select Facebook Page
+# ══════════════════════════════════════════════════════════════════
+phase_2_select_page:
+  description: User selects which Facebook Page to use for Lead Gen
+
+  step_1_list_pages:
+    http: "GET /facebook/pages/list?org_id=100&type=12"
+    action_class: com.centilio.reports.integration.action.FacebookPagesListAction
+    method: readAction()
+    calls:
+      - class: com.centilio.reports.services.FacebookPagesListServe
+        method: faceBookPages(type=12, orgId=100)
+        logic:
+          load_token:
+            step1: ChannelSerivesImp.getChannelsInfo(12, 100) → CHANNELS row → channel_id
+            step2: SocialRepository.getSocialInfoUsingPkId(channel_id) → user access token
+          facebook_api_call:
+            url: "https://graph.facebook.com/{FACEBOOK_USER_ID}/accounts"
+            params:
+              access_token: USER_TOKEN
+              fields: "id,name,picture,pagetoken"
+          build_response:
+            format: '{ "pages": [ { "page_name": "...", "page_url": "..." } ] }'
+
+  step_2_store_selected_pages:
+    http: "POST /facebook/pages/store"
+    request_body:
+      org_id: 100
+      type: 12
+      pages:
+        - pagename: "My Business Page"
+          pageprofile: "https://picture-url.jpg"
+    action_class: com.centilio.reports.integration.action.FacebookPageTokenAction
+    method: writeAction()
+    calls:
+      - class: com.centilio.reports.services.FacebookPageTokenServe
+        method: facbookPageTokenStore(orgId=100, indexJson=[pages array], channelType=12)
+        logic:
+          load_user_token:
+            method: channel.getChannelsInfoByTokenType(12, 100, tokenType=1)
+            then: SocialRepository.getSocialInfoUsingPkId(channelId)
+            extracts: access_token, account_id (facebook user ID)
+          re_fetch_pages_from_facebook:
+            url: "https://graph.facebook.com/{FACEBOOK_USER_ID}/accounts"
+            params:
+              access_token: USER_TOKEN
+            note: re-fetches to get real page access_tokens from Facebook
+          match_and_collect:
+            logic: match selected page names against Facebook API response
+            collects_per_page:
+              pageId: Facebook Page ID
+              access_token: page-scoped access token
+              profile_url: page picture URL
+              profile_name: page name
+          persist_page_to_social:
+            method: facebookPageToken(pageIds, orgId, pageTokens, channelType)
+            repository: SocialRepository
+            table: SOCIAL
+            logic:
+              check_existing: "SELECT * FROM SOCIAL WHERE Account_Id IN (pageId)"
+              if_page_exists:
+                operation: UPDATE modified_time only
+                method: SocialRepository.update(tokenInfo, dbpkId)
+              if_page_not_exists:
+                operation: INSERT new page row
+                method: SocialRepository.save(tokenInfo)
+                fields:
+                  account_id: PAGE_ID
+                  access_token: PAGE_ACCESS_TOKEN
+                  profile_url: PAGE_PICTURE_URL
+                  profile_name: PAGE_NAME
+                  created_time: now()
+                  modified_time: now()
+          persist_page_to_channels:
+            method: channel.saveOrUpdateChannelsInfoByPKId(channelsModel, FACEBOOK, orgId)
+            table: CHANNELS
+            fields:
+              org_id: 100
+              channel_type: 12
+              channel_id: SOCIAL.id (page row PK)
+              status: ACTIVE
+              token_type: 2           # 2 = page-level token
+      - description: Schedule daily lead sync job
+        condition: channelType == 12 AND job not already scheduled
+        checks_existing: JobArgumentsRepository.getJobArguments(FACEBOOK_LEAD_SYNC_JOB, orgId)
+        if_not_exists:
+          load_timezone: SettingsServe.getSettings(orgId).getTimezone()
+          calculate_start: tomorrow at 9 AM in org's timezone
+          submit:
+            class: com.centilio.reports.common.scheduler.services.RepeatedSchedulerServe
+            method: submit(RepeatedJobRequest)
+            job_class: com.centilio.reports.job.FacebookLeadSyncJob
+            job_type: FACEBOOK_LEAD_SYNC_JOB
+            repeat_type: EVERY_DAY
+            end_time: NEVER_EXPIRES
+            tables_written: JOB, REPEATED_JOB
+
+  database_state_after_phase_2:
+    SOCIAL:
+      rows: 2
+      row_1_user:
+        access_token: USER_TOKEN
+        account_id: FACEBOOK_USER_ID
+      row_2_page:
+        access_token: PAGE_TOKEN
+        account_id: PAGE_ID
+        ad_account_id: null           # not yet
+    CHANNELS:
+      rows: 2
+      row_1: token_type=1 (user)
+      row_2: token_type=2 (page)
+    REPEATED_JOB:
+      rows: 1
+      job: FacebookLeadSyncJob, EVERY_DAY, starts tomorrow 9 AM
+
+# ══════════════════════════════════════════════════════════════════
+# PHASE 3 — Select Ad Account
+# ══════════════════════════════════════════════════════════════════
+phase_3_select_ad_account:
+  description: User selects which Ad Account to use for Ads data extraction
+
+  step_1_list_ad_accounts:
+    http: "GET /facebook/adaccounts/list?org_id=100&type=12"
+    action_class: com.centilio.reports.integration.action.FacebookAdAccountsListAction
+    method: readAction()
+    calls:
+      - class: com.centilio.reports.services.FacebookAdAccountsListServe
+        method: facebookAdAccounts(type=12, orgId=100)
+        logic:
+          guard:
+            check: ChannelSerivesImp.getChannelsInfo(12, 100) != null
+            if_null: throw "Facebook not connected, run /auth/facebook first"
+          load_token:
+            from_channels: getChannelsInfo(12, 100) → channel_id
+            from_social: SocialRepository.getSocialInfoUsingPkId(channel_id)
+            extracts: access_token, account_id(=facebook user ID)
+          facebook_api_call:
+            url: "https://graph.facebook.com/v19.0/{FACEBOOK_USER_ID}/adaccounts"
+            api_version: v19.0
+            params:
+              access_token: USER_TOKEN
+              fields: "id,account_id,name,account_status,currency,timezone_name"
+          build_response:
+            format: |
+              {
+                "ad_accounts": [
+                  {
+                    "ad_account_id": "act_765709165513273",
+                    "account_id": "765709165513273",
+                    "name": "My Ad Account",
+                    "account_status": 1,
+                    "currency": "INR",
+                    "timezone_name": "Asia/Kolkata"
+                  }
+                ]
+              }
+
+  step_2_store_selected_ad_account:
+    http: "POST /facebook/adaccounts/store"
+    request_body:
+      org_id: 100
+      type: 12
+      ad_accounts:
+        - account_name: "My Ad Account"
+          ad_account_id: "act_765709165513273"
+    action_class: com.centilio.reports.integration.action.FacebookAdAccountTokenAction
+    method: writeAction()
+    calls:
+      - class: com.centilio.reports.services.FacebookAdAccountTokenServe
+        method: facebookAdAccountTokenStore(orgId=100, indexJson, channelType=12)
+        logic:
+          load_user_token:
+            method: channel.getChannelsInfoByTokenType(12, 100, tokenType=1)
+            guard: if null → throw "run /auth/facebook first"
+          re_fetch_ad_accounts:
+            url: "https://graph.facebook.com/v19.0/{FACEBOOK_USER_ID}/adaccounts"
+            params:
+              access_token: USER_TOKEN
+              fields: "id,account_id,name,account_status,currency,timezone_name"
+          match_selected_accounts:
+            logic: match user-selected account names against Facebook response
+            collect_per_matched_account:
+              ad_account_id: "act_765709165513273"
+              name: "My Ad Account"
+              account_status: 1
+              currency: "INR"
+              timezone_name: "Asia/Kolkata"
+          persist:
+            method: storeAdAccountTokens(adAccountIdList, orgId, adAccountTokens, channelType)
+            design_note: "Ad account is stored BY UPDATING the PAGE row in SOCIAL (1 ad account per page)"
+            load_page_record:
+              method: channel.getChannelsInfoByTokenType(12, 100, tokenType=2)
+              guard: if null → throw "connect a page first via /facebook/pages/store"
+              then: SocialRepository.getSocialInfoUsingPkId(pageChannelId) → page record
+            update_page_row:
+              operation: UPDATE
+              method: SocialRepository.update(updateModel, pageChannelId)
+              fields_updated:
+                ad_account_id: "act_765709165513273"
+                ad_account_name: "My Ad Account"
+                modified_time: now()
+              sql: "UPDATE SOCIAL SET ad_account_id=?, ad_account_name=?, modified_time=? WHERE Id=?"
+
+  database_state_after_phase_3:
+    SOCIAL:
+      rows: 2
+      row_2_page:
+        access_token: PAGE_TOKEN
+        account_id: PAGE_ID
+        ad_account_id: "act_765709165513273"   # ← now populated
+        ad_account_name: "My Ad Account"       # ← now populated
+
+# ══════════════════════════════════════════════════════════════════
+# PHASE 4 — Extract Ads Data (manual trigger)
+# ══════════════════════════════════════════════════════════════════
+phase_4_extract_ads_data:
+  description: Manually trigger ads data extraction and sync to 7 database tables
+
+  http: "GET /facebook-ads/extract?platform=12&org_id=100&date_range=weekly"
+  action_class: com.centilio.reports.integration.action.FacebookAdsAction
+  method: readAction()
+  routing:
+    no_action_param: default extraction (this phase)
+    action_merged_data: getMergedData() → joins 7 tables → returns JSON
+    action_export_csv: exportCsv() → CSV download
+    action_export_excel: exportExcel() → .xlsx with 7 sheets
+
+  extraction_flow:
+    class: com.centilio.reports.services.FacebookAdsServe
+    method: extractFacebookAdsDataToSeparateTables(platform=12, dateRange="weekly", orgId=100, userId=1L)
+    steps:
+      load_page_data:
+        method: ChannelSerivesImp.getChannelsInfoByTokenType(FACEBOOK_LEAD_GEN, orgId, tokenType=2)
+        then: SocialRepository.getSocialInfoUsingPkId(pageIntegration.channel_id)
+        extracts:
+          access_token: PAGE_ACCESS_TOKEN          # used for all Ads API calls
+          ad_account_id: "act_765709165513273"      # target account
+      create_api_client:
+        class: com.centilio.reports.services.FacebookApiClientServe
+        constructor: new FacebookApiClientServe(PAGE_ACCESS_TOKEN)
+
+      api_call_1_account_insights:
+        description: Account-level aggregated metrics
+        url: "https://graph.facebook.com/v19.0/act_765709165513273/insights"
+        params:
+          access_token: PAGE_ACCESS_TOKEN
+          level: account
+          fields: "impressions,clicks,spend,reach,frequency,ctr,cpc,cpm,actions,cost_per_action_type,date_start,date_stop"
+          time_range: '{"since":"2026-04-04","until":"2026-04-10"}'    # computed from date_range="weekly"
+          limit: 500
+        retry_policy:
+          max_attempts: 3
+          on_http_429: exponential_backoff
+          delays_ms: [2000, 4000, 8000]
+        parse_method: FacebookApiClientServe.parseAccountInsight()
+        save_to:
+          master_table: fb_accounts
+          repository: com.centilio.reports.repository.FacebookAccountRepository
+          insights_table: fb_account_insights
+          repository: com.centilio.reports.repository.FacebookAccountInsightsRepository
+
+      api_call_2_campaign_insights:
+        description: Campaign-level metrics (1 record per campaign)
+        url: "https://graph.facebook.com/v19.0/act_765709165513273/insights"
+        params:
+          level: campaign
+          fields: "campaign_id,campaign_name,impressions,clicks,spend,reach,frequency,ctr,cpc,cpm,actions,cost_per_action_type,date_start,date_stop"
+        pagination:
+          strategy: cursor-based
+          logic: if response.paging.next exists → fetch again with &after={cursor}
+        parse_method: FacebookApiClientServe.parseCampaignInsight()
+        save_to:
+          master_table: fb_campaigns
+          repository: com.centilio.reports.repository.FacebookCampaignRepository
+          insights_table: fb_campaign_insights
+          repository: com.centilio.reports.repository.FacebookCampaignInsightsRepository
+
+      api_call_3_adset_insights:
+        description: AdSet-level metrics (1 record per adset)
+        url: "https://graph.facebook.com/v19.0/act_765709165513273/insights"
+        params:
+          level: adset
+          fields: "campaign_id,campaign_name,adset_id,adset_name,impressions,clicks,spend,reach,frequency,ctr,cpc,cpm,actions,cost_per_action_type,date_start,date_stop"
+        parse_method: FacebookApiClientServe.parseAdSetInsight()
+        save_to:
+          master_table: fb_adsets
+          repository: com.centilio.reports.repository.FacebookAdSetRepository
+          insights_table: fb_adset_insights
+          repository: com.centilio.reports.repository.FacebookAdSetInsightsRepository
+
+      api_call_4_ad_insights:
+        description: Ad-level metrics (most granular — 1 record per ad)
+        url: "https://graph.facebook.com/v19.0/act_765709165513273/insights"
+        params:
+          level: ad
+          fields: "campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,impressions,clicks,spend,reach,frequency,ctr,cpc,cpm,actions,cost_per_action_type,date_start,date_stop"
+        parse_method: FacebookApiClientServe.parseAdInsight()
+        save_to:
+          master_table: fb_ads
+          repository: com.centilio.reports.repository.FacebookAdRepository
+
+      actions_field_parsing:
+        description: The "actions" JSON array from Facebook is parsed per type
+        parser: com.centilio.reports.util.FacebookDataParserUtil
+        mapped_constants: com.centilio.reports.constants.FacebookActionTypeConstants
+        examples:
+          lead: maps to lead_count field
+          link_click: maps to link_click_count field
+          purchase: maps to purchase_count field
+          add_to_cart: maps to add_to_cart_count field
+
+  auto_register_repeated_job:
+    triggered_by: successful extraction call
+    check: JobArgumentsRepository.getJobArguments(FACEBOOK_ADS_SYNC_REPEATED, orgId)
+    if_not_exists:
+      start_delay: 3 minutes from now
+      class: com.centilio.reports.job.FacebookRepeatedSyncJob
+      repeat: EVERY_TWO_HOURS
+      end: NEVER_EXPIRES
+      submit: RepeatedSchedulerServe.submit(jobRequest)
+
+  database_state_after_phase_4:
+    fb_accounts: 1 row per account synced
+    fb_campaigns: N rows (one per campaign)
+    fb_adsets: N rows (one per adset)
+    fb_ads: N rows (one per ad)
+    fb_account_insights: 1 row per account per date range
+    fb_campaign_insights: N rows per campaign per date range
+    fb_adset_insights: N rows per adset per date range
+    REPEATED_JOB: 1 new row — FacebookRepeatedSyncJob, EVERY_TWO_HOURS
+
+  data_access_modes:
+    merged_json:
+      http: "GET /facebook-ads/extract?action=merged-data&org_id=100&date_range=weekly"
+      method: FacebookAdsServe.getMergedFacebookAdsData(orgId, dateRange)
+      result: joins all 7 tables → unified JSON array
+    csv_export:
+      http: "GET /facebook-ads/extract?action=export-csv&org_id=100&date_range=weekly"
+      method: FacebookAdsServe.exportMergedFacebookAdsDataAsCSV(orgId, dateRange, writer)
+      content_type: text/csv
+      filename: "facebook_ads_report_org100_weekly_{timestamp}.csv"
+    excel_export:
+      http: "GET /facebook-ads/extract?action=export-excel&org_id=100&date_range=weekly"
+      method: FacebookAdsServe.exportMergedFacebookAdsDataAsExcel(orgId, dateRange, outputStream)
+      content_type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+      filename: "facebook_ads_reports_org100_weekly_{timestamp}.xlsx"
+      sheets:
+        - "Account Master"
+        - "Campaign Master"
+        - "AdSet Master"
+        - "Ads Master"
+        - "Account Insights"
+        - "Campaign Insights"
+        - "AdSet Insights"
+
+# ══════════════════════════════════════════════════════════════════
+# PHASE 5 — Auto-Sync (Scheduled Jobs)
+# ══════════════════════════════════════════════════════════════════
+phase_5_auto_sync:
+  description: Two background jobs run indefinitely after setup is complete
+
+  job_1_ads_sync:
+    class: com.centilio.reports.job.FacebookRepeatedSyncJob
+    extends: com.centilio.reports.common.scheduler.job.SchedulerJob
+    method: run()
+    schedule: EVERY_TWO_HOURS
+    first_run: 3 minutes after first manual extraction
+    end: NEVER_EXPIRES
+    flow:
+      step1: JobArgumentsRepository.getJobArguments(jobId) → orgId, userId
+      step2: calculate time window = last 2 hours (System.currentTimeMillis() - 7200000)
+      step3: |
+        FacebookAdsServe.extractFacebookAdsDataToSeparateTables(
+          platform=12,
+          dateRange=null,               ← null = use startTimeMillis for incremental
+          orgId,
+          userId,
+          startTimeMillis               ← incremental start = now - 2h
+        )
+      step4: same 4 API calls as Phase 4 (account/campaign/adset/ad)
+      step5: updates all 7 tables
+      returns_true: job succeeded
+      returns_false: job failed (scheduler retries per its own policy)
+
+  job_2_lead_sync:
+    class: com.centilio.reports.job.FacebookLeadSyncJob
+    schedule: EVERY_DAY
+    first_run: tomorrow at 9 AM in org's local timezone
+    end: NEVER_EXPIRES
+    flow:
+      step1: Load page access token from SOCIAL (token_type=2 for org)
+      step2:
+        fetch_forms:
+          url: "https://graph.facebook.com/v24.0/{page_id}/leadgen_forms"
+          params:
+            access_token: PAGE_TOKEN
+            fields: "id,name"
+            limit: 100
+          pagination: cursor-based, repeat until no next page
+      step3:
+        for_each_form:
+          fetch_leads:
+            url: "https://graph.facebook.com/v24.0/{form_id}/leads"
+            params:
+              access_token: PAGE_TOKEN
+              fields: "created_time,id,ad_id,form_id"
+              filtering: |
+                [
+                  {"field":"time_created","operator":"GREATER_THAN","value":{last_sync_unix_ts}},
+                  {"field":"time_created","operator":"LESS_THAN","value":{current_unix_ts}}
+                ]
+              limit: 100
+            pagination: cursor-based, repeat until no next page
+      step4: store each new lead to database, update last_sync_ts
+
+# ══════════════════════════════════════════════════════════════════
+# FULL DATABASE TABLE REFERENCE
+# ══════════════════════════════════════════════════════════════════
+database_tables:
+  SOCIAL:
+    purpose: Stores Facebook OAuth tokens (user-level and page-level)
+    repository: com.centilio.reports.integration.respository.SocialRepository
+    key_columns:
+      id: primary key
+      account_id: Facebook User ID or Page ID
+      access_token: token (user or page scoped)
+      profile_name: display name
+      profile_url: picture URL
+      ad_account_id: "act_XXXXXXX — populated in Phase 3"
+      ad_account_name: populated in Phase 3
+      created_time: epoch ms
+      modified_time: epoch ms
+
+  CHANNELS:
+    purpose: Maps org_id to SOCIAL tokens, tracks token type
+    repository: com.centilio.reports.integration.respository.ChannelsRepository
+    key_columns:
+      id: primary key
+      org_id: Centilio organization ID
+      channel_type: 12 (FACEBOOK_LEAD_GEN) or 11 (FACEBOOK)
+      channel_id: FK to SOCIAL.id
+      token_type: 1=user token, 2=page token
+      status: ACTIVE / INACTIVE
+
+  fb_accounts:
+    purpose: Facebook Ad Account master data
+    repository: com.centilio.reports.repository.FacebookAccountRepository
+
+  fb_campaigns:
+    purpose: Facebook Campaign master data
+    repository: com.centilio.reports.repository.FacebookCampaignRepository
+
+  fb_adsets:
+    purpose: Facebook AdSet master data
+    repository: com.centilio.reports.repository.FacebookAdSetRepository
+
+  fb_ads:
+    purpose: Facebook Ad master data
+    repository: com.centilio.reports.repository.FacebookAdRepository
+
+  fb_account_insights:
+    purpose: Account-level performance metrics per date range
+    repository: com.centilio.reports.repository.FacebookAccountInsightsRepository
+
+  fb_campaign_insights:
+    purpose: Campaign-level performance metrics per date range
+    repository: com.centilio.reports.repository.FacebookCampaignInsightsRepository
+
+  fb_adset_insights:
+    purpose: AdSet-level performance metrics per date range
+    repository: com.centilio.reports.repository.FacebookAdSetInsightsRepository
+
+  facebook_ads_report:
+    purpose: Unified 155-field report model (denormalized)
+    repository: com.centilio.reports.repository.FacebookAdsReportRepository
+    note: Used when exporting merged data across all levels
+
+  JOB:
+    purpose: One-time scheduled jobs
+    managed_by: com.centilio.reports.common.scheduler.services.SchedulerServe
+
+  REPEATED_JOB:
+    purpose: Recurring scheduled jobs (Facebook ads sync, lead sync)
+    managed_by: com.centilio.reports.common.scheduler.services.RepeatedSchedulerServe
+    jobs_stored:
+      - FacebookLeadSyncJob (EVERY_DAY)
+      - FacebookRepeatedSyncJob (EVERY_TWO_HOURS)
